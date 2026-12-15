@@ -1,25 +1,36 @@
 # eCrew Pairing Saver
 
-A Tampermonkey userscript that reads rosters and pairings from an AIMS eCrew dashboard and
-saves them as PDF, ICS, CSV and XLSX. Look-and-save only: it reads the pages it is given and
-writes files. It changes nothing in eCrew.
+Two Tampermonkey userscripts that read rosters and pairings from an AIMS eCrew dashboard and
+save them as PDF, ICS, CSV and XLSX. Look-and-save only: they read the pages they are given
+and write files. Nothing in eCrew is changed.
 
 ## Install
 
-Open the raw script and Tampermonkey will offer to install it:
+Open each raw link and Tampermonkey will offer to install it.
+
+**The saver** — reads the pages and builds the files:
 
 https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/ecrew-pairing-saver.user.js
 
-**Install from that URL rather than pasting the source.** A pasted script does not track
+**The upload helper** (optional) — hands the finished files to a private GitHub repository of
+your own instead of downloading them. It holds the API token, so the eCrew page never sees
+it; the token is entered once at set-up and kept in the userscript manager's own storage, not
+in the source. It talks only to `api.github.com`, writes only to paths it recognises, and
+refuses to use a public repository as the destination:
+
+https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/ecrew-pairing-saver-helper.user.js
+
+**Install from those URLs rather than pasting the source.** A pasted script does not track
 updates; one installed from the URL checks `@updateURL` and offers each new version. That is
-the whole point of this repository — the script runs on more than one machine, and installs
-that drift apart produce files that disagree with each other.
+the whole point of this repository — these run on more than one machine, and installs that
+drift apart produce files that disagree with each other.
 
 ## This repository is a published artifact
 
-Development happens elsewhere. Only the built script is published here, so the single raw URL
-above is what every install follows.
+Development happens elsewhere. Only the built scripts are published here, so the raw URLs
+above are what every install follows.
 
-Before publishing a new version: bump `@version` and the in-script `VERSION` together, and run
-the test suite. A version that does not increase will not reach any installed copy, and the two
-version strings have drifted apart before.
+Before publishing a new version, bump the `@version` header **and** the matching in-script
+version constant together — `VERSION` in the saver, `helper` in `ops.status()` — then run the
+test suite. A version that does not increase will not reach any installed copy, and those
+pairs of version strings have drifted apart before.
