@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eCrew Pairing Saver - upload helper
 // @namespace    v1-cut.pairing-saver
-// @version      1.1
+// @version      1.3
 // @description  Companion to "eCrew Pairing Saver". Uploads the files it hands over to your private GitHub repository (the drop box), so nothing has to be downloaded on this device. Holds the GitHub token; the eCrew page never sees it.
 // @homepageURL  https://github.com/V1-cut/ecrew-pairing-saver
 // @supportURL   https://github.com/V1-cut/ecrew-pairing-saver/issues
@@ -35,7 +35,9 @@
   const xhrFn = (typeof GM !== 'undefined' && GM.xmlHttpRequest) ? GM.xmlHttpRequest.bind(GM) : (typeof GM_xmlhttpRequest !== 'undefined' ? GM_xmlhttpRequest : null);
 
   const REPO_OK = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-  const PATH_OK = p => p === 'state.json' || (/^inbox\/[0-9]{8}-[0-9]{6}\/(downloads|claude-inbound)\/[^\/\\]+$/.test(p) && !p.includes('..'));
+  // names.json is published by the always-on Mac (through git, not through this helper) and only READ
+  // here, so it is allowed for 'get' and refused for 'put' - see ops.put below.
+  const PATH_OK = p => p === 'state.json' || p === 'names.json' || (/^inbox\/[0-9]{8}-[0-9]{6}\/(downloads|claude-inbound)\/[^\/\\]+$/.test(p) && !p.includes('..'));
   const enc = p => p.split('/').map(encodeURIComponent).join('/');
 
   function github(method, url, token, body) {
@@ -57,7 +59,7 @@
     async status() {
       const repo = await gmGet('repo', ''), token = await gmGet('token', '');
       // 'helper' must stay in step with @version above; they have drifted apart before.
-      return { configured: !!(repo && token), repo: repo || null, helper: '1.1' };
+      return { configured: !!(repo && token), repo: repo || null, helper: '1.3' };
     },
     async setup() {                                                      // asked for from the panel's "Drop box…" button
       const cur = await gmGet('repo', '');
@@ -78,19 +80,20 @@
       const repo = await gmGet('repo', ''), token = await gmGet('token', '');
       const r = await github('GET', `https://api.github.com/repos/${repo}/contents/${enc(path)}`, token);
       if (r.status === 404) return { text: null, sha: null };
-      if (r.status !== 200) throw new Error('GitHub: ' + msgOf(r));
+      if (r.status !== 200) { const e = new Error('GitHub: ' + msgOf(r)); e.status = r.status; throw e; }
       const j = JSON.parse(r.text);
       return { text: fromB64(j.content || ''), sha: j.sha };
     },
     async put({ path, b64, message, sha }) {
       if (!PATH_OK(path)) throw new Error('path not allowed');
+      if (path === 'names.json') throw new Error('names.json is written by the Mac, not from the browser');
       const repo = await gmGet('repo', ''), token = await gmGet('token', '');
       if (!repo || !token) throw new Error('The drop box is not set up.');
       const body = { message: String(message || 'Pairing Saver').slice(0, 200), content: b64 };
       if (sha) body.sha = sha;
       let r = await github('PUT', `https://api.github.com/repos/${repo}/contents/${enc(path)}`, token, body);
       if (r.status === 409 && !sha) { await new Promise(x => setTimeout(x, 1500)); r = await github('PUT', `https://api.github.com/repos/${repo}/contents/${enc(path)}`, token, body); }
-      if (r.status !== 200 && r.status !== 201) throw new Error('GitHub: ' + msgOf(r));
+      if (r.status !== 200 && r.status !== 201) { const e = new Error('GitHub: ' + msgOf(r)); e.status = r.status; throw e; }
       return { sha: JSON.parse(r.text).content.sha };
     },
   };
@@ -100,7 +103,8 @@
     let m; try { m = JSON.parse(e.detail); } catch (x) { return; }
     if (!m || !m.id || !ops[m.op]) return;
     const reply = o => document.dispatchEvent(new CustomEvent('ps-bridge-res', { detail: JSON.stringify({ id: m.id, ...o }) }));
-    const job = () => ops[m.op](m).then(data => reply({ ok: true, data }), err => reply({ ok: false, error: String(err && err.message || err) }));
+    const job = () => ops[m.op](m).then(data => reply({ ok: true, data }),
+      err => reply({ ok: false, error: String(err && err.message || err), status: (err && err.status) || undefined }));
     if (m.op === 'status') job(); else chain = chain.then(job);
   });
 })();

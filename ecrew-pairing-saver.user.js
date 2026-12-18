@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eCrew Pairing Saver
 // @namespace    v1-cut.pairing-saver
-// @version      3.12
+// @version      3.20
 // @description  Look-and-save only. After login, checks the previous, present and next bid month and saves changed Rosters and Pairings (UTC + LCL) with the Unified Converter's file names. No print dialog: pairing PDFs are built by the script.
 // @homepageURL  https://github.com/V1-cut/ecrew-pairing-saver
 // @supportURL   https://github.com/V1-cut/ecrew-pairing-saver/issues
@@ -1382,28 +1382,69 @@ RED_XF</cellXfs>
         if (!r.text) return null;
         try { return JSON.parse(r.text); } catch (e) { return null; }
       },
-      async saveState(st) {
-        const body = { path: 'state.json', b64: b64utf8(JSON.stringify(st, null, 1)), message: 'Pairing Saver: state' };
-        try { stateSha = (await ask('put', { ...body, sha: stateSha })).sha; }
-        catch (e) {                                                      // someone else wrote it meanwhile: take the new sha and write again
+      /**
+       * v3.19: write only if the shared record has not moved since loadState() took the sha.
+       * Returns false on a conflict instead of retrying, so a caller holding a *decision* (a reserved
+       * rank) can recompute it rather than have the write forced through underneath it.
+       */
+      async trySaveState(st) {
+        const b = { path: 'state.json', b64: b64utf8(JSON.stringify(st, null, 1)), message: 'Pairing Saver: state' };
+        try { stateSha = (await ask('put', { ...b, sha: stateSha })).sha; return true; }
+        catch (e) {
+          if (e && e.status && e.status !== 409 && e.status !== 422) throw e;
+          return false;
+        }
+      },
+      async saveState(st, merge) {
+        const bodyOf = s => ({ path: 'state.json', b64: b64utf8(JSON.stringify(s, null, 1)), message: 'Pairing Saver: state' });
+        try { stateSha = (await ask('put', { ...bodyOf(st), sha: stateSha })).sha; return st; }
+        catch (e) {
+          // v3.18: only a conflict may be retried. Anything else (401, 403, rate limit, network) must NOT
+          // be answered by overwriting, which is what the old blind rewrite did.
+          if (e && e.status && e.status !== 409 && e.status !== 422) throw e;
           const r = await ask('get', { path: 'state.json' });
-          stateSha = (await ask('put', { ...body, sha: r.sha || null })).sha;
+          let remote = null; try { remote = r.text ? JSON.parse(r.text) : null; } catch (x) { remote = null; }
+          const merged = (remote && merge) ? merge(remote, st) : st;     // keep the other device's records
+          stateSha = r.sha || null;
+          stateSha = (await ask('put', { ...bodyOf(merged), sha: stateSha })).sha;
+          return merged;                                                 // the caller MUST adopt this
         }
       },
     };
   }
+  /**
+   * v3.18: merge two saved states PER KEY, so two devices saving different trips no longer wipe each
+   * other. Each pairing / roster record is taken from whichever side holds the later `at`; a key present
+   * on one side only is kept. Shared settings (icsOff), `unack` and `lastRun` follow the state with the
+   * later `savedAt`, and an icsOff that the newer state has deleted stays deleted.
+   */
+  const mergeState = (remote, local) => {
+    if (!remote) return local || null;
+    if (!local) return remote;
+    const pick = (a, b) => (((b && b.at) || 0) > ((a && a.at) || 0) ? b : a);
+    const byKey = (ra, la) => { const o = { ...(ra || {}) }; for (const [k, v] of Object.entries(la || {})) o[k] = pick(o[k], v); return o; };
+    const newer = ((remote.savedAt || 0) >= (local.savedAt || 0)) ? remote : local;
+    const older = newer === remote ? local : remote;
+    const out = { ...older, ...newer,
+      pairings: byKey(remote.pairings, local.pairings),
+      rosters:  byKey(remote.rosters,  local.rosters),
+      savedAt:  Math.max(remote.savedAt || 0, local.savedAt || 0) };
+    if (!('icsOff' in newer)) delete out.icsOff;                        // a delete on the newer side wins
+    return out;
+  };
+
   /** The newer of two saved states (by savedAt); either may be null. */
   const newerState = (a, b) => [a, b].filter(Boolean).sort((x, y) => (y.savedAt || 0) - (x.savedAt || 0))[0] || null;
   const runIdOf = d => d.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);      // 20261113-181500
 
-  const api = { unackDays, unackItems, eventShape, makeDrop, newerState, runIdOf, bidMonth, bidMonthOf, shiftBidMonth, nextPairing, pairingFileNames, nextRoster, rosterFileNames, rosterFingerprint, rosterFingerprintV1,
+  const api = { unackDays, unackItems, eventShape, makeDrop, newerState, mergeState, runIdOf, bidMonth, bidMonthOf, shiftBidMonth, nextPairing, pairingFileNames, nextRoster, rosterFileNames, rosterFingerprint, rosterFingerprintV1,
     pairingInfo, rosterDayKey, savedKeyFor, hash, pairingSuffix, pairingRank, tripsOf, dutyGroups, legSnapshot, diffLegs, modelSnapshot, sameTrip, actualsMoved, significantChange, hiddenFromRoster, legTimes, rosterLine, rankFloorFromNames, rosterLetterFloor, keyIso, tagOf, outputFileNames, makePdf, layoutDetails, pdfText, MONTHS, converter: typeof PSConv !== 'undefined' ? PSConv : null };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================================================================ browser
 
   if (window.top !== window) return;                    // dashboard only, not its frames
-  const VERSION = '3.12';
+  const VERSION = '3.20';
 
   // Which INSTALL wrote this file. The saver runs on more than one device and the revision
   // letters collide because neither instance can see the other's saves (payroll-script-bugs
@@ -1452,7 +1493,8 @@ RED_XF</cellXfs>
     let m; try { m = JSON.parse(e.detail); } catch (x) { return; }
     const p = pending.get(m.id); if (!p) return;
     pending.delete(m.id);
-    if (m.ok) p.res(m.data); else p.rej(new Error(m.error || 'upload helper error'));
+    if (m.ok) p.res(m.data);
+    else { const err = new Error(m.error || 'upload helper error'); if (m.status) err.status = m.status; p.rej(err); }
   });
   const askHelper = (op, args = {}, timeout = 180000) => new Promise((res, rej) => {
     const id = 'r' + (++reqNo) + '-' + Date.now();
@@ -1685,7 +1727,10 @@ RED_XF</cellXfs>
     const dry = !!opts.dryRun;
     // v3.3 — names already in the destination folders, so a revision saved outside the saver
     // (eCrew's own print, another device) is never handed out twice. Supplied by the caller.
-    const existing = Array.isArray(opts.existingNames) ? opts.existingNames : [];
+    // v3.20: `existingNames` was read here and NOTHING ever supplied it, so rankFloorFromNames and
+    // rosterLetterFloor - both correct and tested - were dead in practice. The always-on Mac now
+    // publishes names.json beside state.json; it is read below, once `drop` exists.
+    let existing = Array.isArray(opts.existingNames) ? opts.existingNames : [];
     const choose = !dry && typeof opts.choose === 'function' ? opts.choose : null;
     // With a picker, each item's save is held back as a closure and run only if it is ticked.
     const held = [];
@@ -1705,6 +1750,24 @@ RED_XF</cellXfs>
     const dir = dry || drop ? null : await saveFolder();
     out.folder = dir ? dir.name : null;
     if (hs && !hs.configured) say('The upload helper is installed but not set up (panel: "Drop box…").');
+    // v3.20: the disk floor. names.json is written by the always-on Mac after each pull, so it lags by
+    // up to one pull cycle - it is the backstop for state that has been lost or reset, not the primary
+    // guard against two devices at once (that is the rank reservation). A missing or stale file is not
+    // an error: the run carries on with whatever the caller supplied.
+    if (drop && !existing.length) {
+      try {
+        const nj = await askHelper('get', { path: 'names.json' });
+        if (nj && nj.text) {
+          const j = JSON.parse(nj.text);
+          const names = [];
+          for (const list of Object.values(j.folders || {})) if (Array.isArray(list)) names.push(...list);
+          if (names.length) {
+            existing = names;
+            say(`Disk floor: ${names.length} file names from names.json${j.at ? ' (' + String(j.at).slice(0, 16).replace('T', ' ') + ')' : ''}.`);
+          }
+        } else say('No names.json in the drop box yet; the disk floor is not in use.');
+      } catch (e) { say(`Could not read names.json (${e.message}); carrying on without the disk floor.`); }
+    }
     if (!dry) say(drop ? `Uploading to the drop box ${hs.repo}; nothing is downloaded here.` : dir ? `Saving straight into the folder "${dir.name}".` : 'Saving as browser downloads.');
     const deliver = async (blob, file, sub) => {
       if (drop) return drop.put(file, await blobB64(blob), !!sub);       // an upload that fails stops this item; it is retried next run
@@ -1713,10 +1776,10 @@ RED_XF</cellXfs>
     };
     let st = await loadState();
     if (drop) {                                                          // the drop box's record is shared by every device
-      try { st = newerState(await drop.loadState(), st) || st; st.pairings = st.pairings || {}; st.rosters = st.rosters || {}; }
+      try { st = mergeState(await drop.loadState(), st) || st; st.pairings = st.pairings || {}; st.rosters = st.rosters || {}; }
       catch (e) { fail(`Could not read the drop box (${e.message}). Nothing was saved.`); emit('done', out); return out; }
     }
-    const persist = async () => { await saveState(st); if (drop) await drop.saveState(st); };
+    const persist = async () => { await saveState(st); if (drop) st = await drop.saveState(st, mergeState); };
     const today = todayParts();
     const cur = bidMonthOf(today);
     // The month just ended is closed out (Hours + final pairings) only if it was being tracked.
@@ -1852,7 +1915,57 @@ RED_XF</cellXfs>
                 last = { ...last, rank: floor };
               }
             }
-            const n = nextPairing(info.key, info.fp, info.allFlown, last);
+            let n = nextPairing(info.key, info.fp, info.allFlown, last);
+            /**
+             * v3.19 — RESERVE THE RANK BEFORE THE SLOW WORK.
+             *
+             * The letter is rendered INTO both PDFs (detailsPdf is given names.utc / names.lcl), so it
+             * cannot be renumbered afterwards without re-rendering. And the gap between here and the
+             * state write in run() spans PDF generation, the converter, every upload, and - whenever the
+             * picker is shown - the user. Two devices in that window both pass their own compare-and-swap
+             * and both write, because each sha is valid at the moment it is used. CAS protects the file;
+             * it does not protect the decision. So the rank is claimed here, first, against a freshly read
+             * sha: a rival claim is seen before any file carries the letter.
+             *
+             * A run that dies between the reservation and run() leaves a rank with no files. The next run
+             * reads that rank as `last` and steps past it, so a crash costs a letter and never a
+             * collision. The reservation carries last.msnap / last.legs forward so the crash does not
+             * also blind the next run's change comparison.
+             */
+            if (!dry && drop && !n.unchanged) {
+              let claimed = false;
+              for (let attempt = 0; attempt < 4 && !claimed; attempt++) {
+                let remote = null;
+                try { remote = await drop.loadState(); }                     // also refreshes the sha
+                catch (e) { say(`${info.title} ${info.key}: could not re-read the drop box (${e.message}); saving without reserving the letter.`); break; }
+                // Compare against the REMOTE record, never the merged one: on a retry our own
+                // uncommitted reservation has the later `at` and would win the merge, which would make
+                // this read as a rival's claim and skip a letter for nothing.
+                const held = (remote && remote.pairings) ? remote.pairings[info.key] : null;
+                if (held && held.id === t.id && held.rank >= n.rank) {
+                  if (n.rank >= 100 && held.rank >= 100) {                   // the final is already saved elsewhere
+                    say(`${info.title} ${info.key}: another device has already saved the final (${pairingFileNames(info.key, 'F', tag).utc}).`);
+                    out.unchanged.push(pairingFileNames(info.key, 'F', tag).utc);
+                    pg.close(); pg = null; n = null; break;
+                  }
+                  say(`${info.title} ${info.key}: another device holds ${pairingFileNames(info.key, pairingSuffix(held.rank), tag).utc}; taking the next letter.`);
+                  n = nextPairing(info.key, info.fp, info.allFlown, held);
+                }
+                st = mergeState(remote, st) || st;
+                st.pairings = st.pairings || {}; st.rosters = st.rosters || {};
+                // carry msnap / legs forward so a crash between here and run() does not also blind
+                // the next run's change comparison
+                st.pairings[info.key] = { ...(held && held.id === t.id ? held : {}),
+                  rank: n.rank, fp: info.fp, at: Date.now(), trip: info.title, route: t.croute,
+                  id: t.id, tag, reserving: true };
+                st.savedAt = Date.now();
+                await saveState(st);
+                try { claimed = await drop.trySaveState(st); }
+                catch (e) { say(`${info.title} ${info.key}: could not reserve the letter (${e.message}).`); break; }
+              }
+              if (n === null) continue;                                       // final already saved elsewhere
+              if (!claimed) say(`${info.title} ${info.key}: the letter could not be reserved after several tries; saving as ${pairingSuffix(n.rank) || '(no letter)'} anyway.`);
+            }
             const names = pairingFileNames(info.key, n.suffix, tag);
             rec.pairings.push({ trip: info.title, key: info.key, name: names.utc, unchanged: n.unchanged, first: !last });
             if (n.unchanged) {
@@ -1914,18 +2027,21 @@ RED_XF</cellXfs>
                   await deliver(utcPdf.blob, names.utc + '.pdf'); await deliver(lclPdf.blob, names.lcl + '.pdf');
                   if (c) {
                     await deliver(new Blob([c.csv], { type: 'text/csv' }), outNames.csv, INBOUND);
-                    await deliver(new Blob([c.ics], { type: 'text/calendar' }), outNames.ics, INBOUND);
+                    // v3.13 (CJ, 18 Dec 2026): the .ics can be switched off in the panel, now that CJs Logbook
+                    // keeps the Work calendar up to date. Shared by every device through the drop box record.
+                    if (!st.icsOff) await deliver(new Blob([c.ics], { type: 'text/calendar' }), outNames.ics, INBOUND);
                     await deliver(new Blob([c.xlsx], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), outNames.xlsx, INBOUND);
                   }
                   if (movedFrom) delete st.pairings[movedFrom];
                   // The snapshot is of the whole pairing even when only a fragment was converted:
                   // the PDFs saved are complete, and the next run must compare against the whole trip.
+                  // reserving is dropped here: the files are out, so this rank is no longer a claim.
                   st.pairings[info.key] = { rank: n.rank, fp: info.fp, at: Date.now(), trip: info.title, route: t.croute, id: t.id, tag, msnap, ...(snap ? { legs: snap } : {}) };
                   await persist();
                 }
                 savedFile(names.utc); savedFile(names.lcl);
                 if (partial) say(`${info.title} ${info.key}: PDFs hold the whole trip; the converter files cover ${c ? c.legs : 0} of ${conv.total} flights.`);
-                if (c) for (const k of ['csv', 'ics', 'xlsx']) { out.saved.push(outNames[k]); emit('ok', (dry ? 'Would save ' : 'Saved ') + outNames[k] + ' (Claude Inbound)'); }
+                if (c) for (const k of st.icsOff ? ['csv', 'xlsx'] : ['csv', 'ics', 'xlsx']) { out.saved.push(outNames[k]); emit('ok', (dry ? 'Would save ' : 'Saved ') + outNames[k] + ' (Claude Inbound)'); }
               },
             });
           } catch (e) { fail(`${t.label} ${t.start.slice(0, 10)}: ${e.message}`); }
@@ -1961,14 +2077,33 @@ RED_XF</cellXfs>
     const hs = await helperStatus();
     const drop = hs && hs.configured ? makeDrop(askHelper, 'x') : null;
     let st = await loadState();
-    if (drop) st = newerState(await drop.loadState(), st) || st;
+    if (drop) st = mergeState(await drop.loadState(), st) || st;
     st.pairings = st.pairings || {};
     const r = pairingRank(suffix);
     if (suffix == null) delete st.pairings[key];
     else if (r == null) throw new Error('Letter must be empty, a-z (not f) or F.');
     else st.pairings[key] = { rank: r, fp: 'manual', at: Date.now() };
     await saveState(st);
-    if (drop) await drop.saveState(st);
+    if (drop) st = await drop.saveState(st, mergeState);
+  }
+
+  /** v3.13: switch the calendar .ics on or off for every device (kept in the shared record). Returns the new value. */
+  async function setIcsOff(off) {
+    const hs = await helperStatus();
+    const drop = hs && hs.configured ? makeDrop(askHelper, 'x') : null;
+    let st = await loadState();
+    if (drop) st = mergeState(await drop.loadState(), st) || st;
+    st.pairings = st.pairings || {}; st.rosters = st.rosters || {};
+    if (off) st.icsOff = true; else delete st.icsOff;
+    st.savedAt = Date.now();                                             // so the delete wins the merge
+    await saveState(st);
+    if (drop) st = await drop.saveState(st, mergeState);
+    return !!off;
+  }
+  async function icsIsOff() {
+    let st = await loadState();
+    try { const hs = await helperStatus(); if (hs && hs.configured) st = newerState(await makeDrop(askHelper, 'x').loadState(), st) || st; } catch (e) { }
+    return !!st.icsOff;
   }
 
   // ================================================================ panel
@@ -2159,7 +2294,7 @@ RED_XF</cellXfs>
     });
   }
 
-  let panel = null, logBox = null, btns = [];
+  let panel = null, logBox = null, btns = [], icsBtn = null;
   function showPanel() {
     if (panel) { panel.style.display = ''; return; }
     logBox = h('div', {});
@@ -2169,10 +2304,18 @@ RED_XF</cellXfs>
       h('button', { class: 'sec', onclick: () => { logBox.textContent = ''; run({ choose: pickItems }); sync(); } }, 'Check, choose and save…'),
       h('button', { class: 'sec', onclick: () => go(true) }, 'Check only'),
       h('button', { class: 'sec', onclick: fixLetter }, 'Fix a letter…'),
+      icsBtn = h('button', { class: 'sec', onclick: async () => {
+        try {
+          const off = await setIcsOff(!(await icsIsOff()));
+          icsBtn.textContent = `Calendar .ics: ${off ? 'Off' : 'On'}`;
+          logBox.append(h('div', { class: 'l' }, off ? 'Calendar .ics files are off on every device (CJs Logbook keeps the Work calendar up to date).' : 'Calendar .ics files are on again on every device.'));
+        } catch (e) { logBox.append(h('div', { class: 'err' }, e.message)); }
+      } }, 'Calendar .ics: …'),
       h('button', { class: 'sec', onclick: async () => { try { const r = await askHelper('setup', {}, 600000); logBox.append(h('div', { class: 'l' }, r.message)); } catch (e) { logBox.append(h('div', { class: 'err' }, /did not answer/.test(e.message) ? 'The upload helper userscript is not installed in this browser.' : e.message)); } } }, 'Drop box…'),
       h('button', { class: 'sec', onclick: async () => { try { const n = await chooseFolder(); logBox.append(h('div', { class: 'l' }, `Files will be saved straight into "${n}".`)); } catch (e) { if (e.name !== 'AbortError') logBox.append(h('div', { class: 'err' }, e.message)); } } }, 'Save folder…'), h('button', { class: 'sec', onclick: () => { panel.style.display = 'none'; } }, 'Hide')];
     panel = h('div', { id: 'ps-panel' }, h('h3', {}, `Pairing Saver ${VERSION} (look and save only)`), logBox, h('div', {}, ...btns));
     document.body.append(panel);
+    icsIsOff().then(off => { icsBtn.textContent = `Calendar .ics: ${off ? 'Off' : 'On'}`; }, () => { });
   }
   const sync = () => { for (const b of btns.slice(0, 4)) b.disabled = !!running; if (running) running.finally(() => setTimeout(sync, 0)); };
   listeners.push((kind, msg) => {
@@ -2188,12 +2331,42 @@ RED_XF</cellXfs>
     try { await setLastPairing(key, v.trim() === 'F' ? 'F' : v.trim().toLowerCase()); alert('Noted.'); } catch (e) { alert(e.message); }
   }
 
+  // v3.14/3.15 (CJ, 18DEC26): eCrew signs out after inactivity even with the tab open, and quiet server
+  // reads did not stop it. While nobody is using the Dashboard (tab hidden, or no real input for
+  // 3 min), at a random 6-15 minute gap, the Dashboard reloads itself (CJ's choice, 3.15: it is
+  // eCrew's landing page). It does not reload while a save is running or while the Bidline Bidding
+  // page is open inside it; then it only sends a mouse movement. A reload starts the automatic
+  // check only if the last one was over an hour ago. Look and save only: nothing is clicked or changed; it stops once signed out.
+  const biddingOpen = () => { try { return [...document.querySelectorAll('iframe')].some(f => /BidlineBidding/i.test(f.contentWindow.location.pathname)); } catch (e) { return true; } };
+  function nudge() {
+    let lastInput = Date.now();
+    for (const ev of ['mousemove', 'keydown', 'pointerdown', 'wheel', 'touchstart']) document.addEventListener(ev, e => { if (e.isTrusted) lastInput = Date.now(); }, true);
+    const gap = () => (6 + Math.random() * 9) * 60e3;
+    const tick = () => {
+      if (typeof window.MenuCall !== 'function') return;                 // no live Dashboard: signed out
+      if (document.hidden || Date.now() - lastInput > 3 * 60e3) {
+        if (!running && !biddingOpen()) {
+          try { sessionStorage.setItem('ps-reload', String(Date.now())); } catch (e) { }
+          location.reload(); return;
+        }
+        const x = 5 + Math.random() * 50, y = 5 + Math.random() * 50;
+        for (const t of [document, document.body]) t.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x, clientY: y }));
+      }
+      setTimeout(tick, gap());
+    };
+    setTimeout(tick, gap());
+  }
+
   function boot() {
     if (document.getElementById('ps-btn')) return;
     document.head.append(h('style', {}, css));
     document.body.append(h('button', { id: 'ps-btn', onclick: showPanel }, '💾 Pairing Saver'));
+    nudge();
     // After login: run by itself, once per login (sessionStorage is emptied when eCrew logs out).
     if (window.__PS_NO_AUTORUN) return;
+    // A keep-alive reload (3.15) runs the automatic check only when the last one was over an hour
+    // ago (3.16/3.17, CJ chose hourly: every reload would mean 100+ full checks a day).
+    try { const r = +sessionStorage.getItem('ps-reload') || 0; sessionStorage.removeItem('ps-reload'); if (r && Date.now() - r < 2 * 60e3 && Date.now() - (+sessionStorage.getItem('ps-autorun') || 0) < 3600e3) return; } catch (e) { }
     // One-touch login (companion script) or the "#ps-go" shortcut: run now, even inside the 30-minute window.
     let oneTouch = /(^|[#&])ps-go\b/.test(location.hash);
     try { const t = +sessionStorage.getItem('ps-go') || 0; if (t && Date.now() - t < 10 * 60 * 1000) oneTouch = true; sessionStorage.removeItem('ps-go'); } catch (e) { }
