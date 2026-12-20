@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eCrew Pairing Saver
 // @namespace    v1-cut.pairing-saver
-// @version      3.20
+// @version      3.21
 // @description  Look-and-save only. After login, checks the previous, present and next bid month and saves changed Rosters and Pairings (UTC + LCL) with the Unified Converter's file names. No print dialog: pairing PDFs are built by the script.
 // @homepageURL  https://github.com/V1-cut/ecrew-pairing-saver
 // @supportURL   https://github.com/V1-cut/ecrew-pairing-saver/issues
@@ -1133,8 +1133,9 @@ RED_XF</cellXfs>
    * this the saver would hand out a letter that already exists. names: file names as found in
    * the destination folders, with or without extension.
    */
-  function rankFloorFromNames(key, tag, names) {
+  function rankFloorFromNames(key, tag, names, below) {
     const head = 'Pairing ' + (tag ? tag + ' ' : '') + 'UTC ' + key;
+    const cap = (typeof below === 'number') ? below : Infinity;
     let floor = -1;
     for (const raw of names || []) {
       const m = /^(.*?)(?:\.[A-Za-z0-9]+)?$/.exec(String(raw).trim());
@@ -1143,10 +1144,52 @@ RED_XF</cellXfs>
       const rest = base.slice(head.length).trim();
       if (/ part$/.test(rest)) continue;
       const r = pairingRank(rest);
-      if (r != null && r > floor) floor = r;
+      if (r != null && r < cap && r > floor) floor = r;
     }
     return floor;
   }
+
+  /**
+   * v3.21 — F is terminal (CJ, 18 Dec 2026): nothing ever follows it and only ONE F exists per
+   * pairing. Where a Claude-based action creates a second F, the original is demoted to the next
+   * available letter in the regular series — the highest primary on disk plus one, so a trip at
+   * 'a b c d e g h i F' demotes its F to 'j' — and the new file becomes F.
+   *
+   * THE SAVER CANNOT PERFORM A DEMOTION. It renders names and uploads; the Studio pulls and the
+   * File Mover files. So the marker below is a WORK ORDER, not an action: state holds the intent,
+   * names.json holds the fact. Until the Studio's pull script is updated, names.json is never
+   * written, the confirmation leg is dead, and a demotion can be confirmed only by hand.
+   */
+  const demotionTarget = (key, tag, names) => {
+    const primary = rankFloorFromNames(key, tag, names, 100);           // highest BELOW F
+    return Math.min(Math.floor(primary < 0 ? 0 : primary) + 1, PAIRING_LETTERS.length);
+  };
+  const openDemotion = (rec, toRank, outputs, now) => ({ ...(rec || {}),
+    demoting: { from: 100, to: toRank, outputs: outputs.slice(), at: now } });
+  const clearDemotion = (rec, now) => { const o = { ...(rec || {}) }; delete o.demoting; o.demotedAt = now; return o; };
+  /**
+   * Both name sets must be present: the old content at `to` AND the new content at F. Absence of
+   * the old F name is NOT confirmation — a rename that moved the file and a rename that lost it
+   * look identical from the F side alone.
+   *
+   * `outputs` is recorded at open time on purpose. icsOff is on, so a demotion today touches four
+   * files, not five; recording what actually went out means re-enabling ICS later does not
+   * retroactively make an old demotion look incomplete.
+   */
+  const demotionSatisfied = (key, tag, d, names) => {
+    const bare = n => String(n).replace(/\.[A-Za-z0-9]+$/, '').trim();
+    const have = new Set((names || []).map(bare));
+    const want = [];
+    for (const rank of [d.to, d.from]) {
+      const sfx = pairingSuffix(rank), pn = pairingFileNames(key, sfx, tag);
+      // NB the converter outputs carry NO OT/TFDO tag where the pairing PDFs do, and
+      // outputFileNames takes the whole stem rather than (key, suffix, tag).
+      const on = outputFileNames(key + sfx);
+      for (const kind of d.outputs) want.push(bare(kind === 'utc' ? pn.utc : kind === 'lcl' ? pn.lcl : on[kind]));
+    }
+    const missing = want.filter(n => n && !have.has(n));
+    return { ok: missing.length === 0, missing, want };
+  };
 
   /** The highest letter already on disk for a roster base ('Roster UTC 17NOV26'); '' if only the bare name. */
   function rosterLetterFloor(base, names) {
@@ -1423,10 +1466,33 @@ RED_XF</cellXfs>
     if (!local) return remote;
     const pick = (a, b) => (((b && b.at) || 0) > ((a && a.at) || 0) ? b : a);
     const byKey = (ra, la) => { const o = { ...(ra || {}) }; for (const [k, v] of Object.entries(la || {})) o[k] = pick(o[k], v); return o; };
+    /**
+     * v3.21 — the demotion marker must survive this merge, in both directions.
+     *
+     * byKey takes the winning record WHOLE, so a device that saves while another is mid-demotion
+     * wins the key by `at` and the marker vanishes, leaving a half-rename on disk with nothing
+     * pointing at it. icsOff's rule (newer side wins, deletes included) is the wrong model: a save
+     * that knows nothing about a demotion must not clear it. A plain sticky re-attach is wrong too
+     * — it resurrects a marker a device legitimately cleared, from a stale peer. So the CLAIM and
+     * the CLEAR each carry a time and the later one wins.
+     */
+    const byPairing = (ra, la) => {
+      const o = { ...(ra || {}) };
+      for (const [k, v] of Object.entries(la || {})) {
+        const a = o[k], b = v, w = { ...pick(a, b) };
+        const claim = [a && a.demoting, b && b.demoting].filter(Boolean)
+          .sort((x, y) => (y.at || 0) - (x.at || 0))[0] || null;
+        const clear = Math.max((a && a.demotedAt) || 0, (b && b.demotedAt) || 0);
+        if (claim && clear < (claim.at || 0)) w.demoting = claim; else delete w.demoting;
+        if (clear) w.demotedAt = clear; else delete w.demotedAt;
+        o[k] = w;
+      }
+      return o;
+    };
     const newer = ((remote.savedAt || 0) >= (local.savedAt || 0)) ? remote : local;
     const older = newer === remote ? local : remote;
     const out = { ...older, ...newer,
-      pairings: byKey(remote.pairings, local.pairings),
+      pairings: byPairing(remote.pairings, local.pairings),
       rosters:  byKey(remote.rosters,  local.rosters),
       savedAt:  Math.max(remote.savedAt || 0, local.savedAt || 0) };
     if (!('icsOff' in newer)) delete out.icsOff;                        // a delete on the newer side wins
@@ -1438,13 +1504,13 @@ RED_XF</cellXfs>
   const runIdOf = d => d.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);      // 20261113-181500
 
   const api = { unackDays, unackItems, eventShape, makeDrop, newerState, mergeState, runIdOf, bidMonth, bidMonthOf, shiftBidMonth, nextPairing, pairingFileNames, nextRoster, rosterFileNames, rosterFingerprint, rosterFingerprintV1,
-    pairingInfo, rosterDayKey, savedKeyFor, hash, pairingSuffix, pairingRank, tripsOf, dutyGroups, legSnapshot, diffLegs, modelSnapshot, sameTrip, actualsMoved, significantChange, hiddenFromRoster, legTimes, rosterLine, rankFloorFromNames, rosterLetterFloor, keyIso, tagOf, outputFileNames, makePdf, layoutDetails, pdfText, MONTHS, converter: typeof PSConv !== 'undefined' ? PSConv : null };
+    pairingInfo, rosterDayKey, savedKeyFor, hash, pairingSuffix, pairingRank, tripsOf, dutyGroups, legSnapshot, diffLegs, modelSnapshot, sameTrip, actualsMoved, significantChange, hiddenFromRoster, legTimes, rosterLine, rankFloorFromNames, rosterLetterFloor, demotionTarget, openDemotion, clearDemotion, demotionSatisfied, keyIso, tagOf, outputFileNames, makePdf, layoutDetails, pdfText, MONTHS, converter: typeof PSConv !== 'undefined' ? PSConv : null };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================================================================ browser
 
   if (window.top !== window) return;                    // dashboard only, not its frames
-  const VERSION = '3.20';
+  const VERSION = '3.21';
 
   // Which INSTALL wrote this file. The saver runs on more than one device and the revision
   // letters collide because neither instance can see the other's saves (payroll-script-bugs
@@ -1913,6 +1979,50 @@ RED_XF</cellXfs>
               if (floor > last.rank && floor < 100) {
                 say(`${info.title} ${info.key}: ${pairingFileNames(info.key, pairingSuffix(floor), tag).utc} is already on disk; carrying on from there.`);
                 last = { ...last, rank: floor };
+              }
+            }
+            /**
+             * v3.21 — an F already on disk is terminal WHATEVER STATE REMEMBERS.
+             *
+             * The floor above is discarded at 100 and above (`floor < 100`), so a run whose state was
+             * lost or re-based computed a final again, wrote a second `…F`, and the filer resolved the
+             * clash by appending " 2". That is the duplicate-F mechanism behind the DEC26 mess: the
+             * reservation's own "another device has already saved the final" check only fires when the
+             * rival F is in STATE, and amnesia is precisely the case where it is not.
+             *
+             * Under the 18 Dec rule the new final becomes F and the existing one is demoted. The saver
+             * cannot rename, so it records the demotion as a work order and declines to save until the
+             * rename has been confirmed on disk. Declining is the safe direction: a part-applied
+             * demotion leaves a 'j' pairing beside an 'F' payroll extract, across two folders.
+             */
+            const fFloor = rankFloorFromNames(info.key, tag, existing);
+            if (fFloor >= 100 && (!last || last.rank < 100)) {
+              const fname = pairingFileNames(info.key, 'F', tag).utc;
+              const pending = st.pairings[info.key] && st.pairings[info.key].demoting;
+              if (!dry && !pending) {
+                const to = demotionTarget(info.key, tag, existing);
+                const kinds = st.icsOff ? ['utc', 'lcl', 'csv', 'xlsx'] : ['utc', 'lcl', 'csv', 'ics', 'xlsx'];
+                st.pairings[info.key] = openDemotion(st.pairings[info.key], to, kinds, Date.now());
+                st.savedAt = Date.now();
+                await persist();
+                say(`${info.title} ${info.key}: ${fname} is already on disk and F is terminal. Recorded a pending demotion to ${pairingSuffix(to)}; not saving a second final until the rename is confirmed.`);
+              } else {
+                say(`${info.title} ${info.key}: ${fname} is on disk with a demotion still unconfirmed; not saving.`);
+              }
+              out.unchanged.push(fname);
+              pg.close(); pg = null; continue;
+            }
+            const held0 = st.pairings[info.key];
+            if (held0 && held0.demoting) {
+              const chk = demotionSatisfied(info.key, tag, held0.demoting, existing);
+              if (chk.ok) {
+                st.pairings[info.key] = clearDemotion(held0, Date.now());
+                st.savedAt = Date.now();
+                await persist();
+                say(`${info.title} ${info.key}: demotion to ${pairingSuffix(held0.demoting.to)} confirmed on disk; cleared.`);
+              } else {
+                say(`${info.title} ${info.key}: demotion to ${pairingSuffix(held0.demoting.to)} is unconfirmed (missing ${chk.missing.join(', ')}); not saving.`);
+                pg.close(); pg = null; continue;
               }
             }
             let n = nextPairing(info.key, info.fp, info.allFlown, last);
