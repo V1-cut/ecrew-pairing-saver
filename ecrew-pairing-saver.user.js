@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eCrew Pairing Saver
 // @namespace    v1-cut.pairing-saver
-// @version      3.21
+// @version      3.22
 // @description  Look-and-save only. After login, checks the previous, present and next bid month and saves changed Rosters and Pairings (UTC + LCL) with the Unified Converter's file names. No print dialog: pairing PDFs are built by the script.
 // @homepageURL  https://github.com/V1-cut/ecrew-pairing-saver
 // @supportURL   https://github.com/V1-cut/ecrew-pairing-saver/issues
@@ -668,6 +668,13 @@ RED_XF</cellXfs>
       xlsx: pay.bytes,
       legs: legs.length,
       total: r.legs.length,
+      // v3.22 - what the CSV and XLSX ACTUALLY carry. `legs` / `total` count ticked flights, but
+      // toCSV and payrollRows both drop gateways AFTER the pick (a gateway is an unpaid commute to
+      // or from base and carries no converter row), so a report built on `legs` overstates the
+      // files whenever a gateway is ticked. Counted here rather than at the call site so the two
+      // can never drift.
+      csvLegs: withoutGateways(legs).length,
+      csvTotal: withoutGateways(r.legs).length,
       partial: !whole,
       legList: r.legs.map((l) => ({ flight: l.flight, dep: l.dep, arr: l.arr, dh: !!l.dh, tail: l.tail || "", dutyStart: l.dutyStartUtc, on: l.utc.on ?? null, std: l.utc.std, sta: l.utc.sta, off: l.utc.off ?? null }))
     };
@@ -1510,7 +1517,7 @@ RED_XF</cellXfs>
   // ================================================================ browser
 
   if (window.top !== window) return;                    // dashboard only, not its frames
-  const VERSION = '3.21';
+  const VERSION = '3.22';
 
   // Which INSTALL wrote this file. The saver runs on more than one device and the revision
   // letters collide because neither instance can see the other's saves (payroll-script-bugs
@@ -2001,7 +2008,7 @@ RED_XF</cellXfs>
               const pending = st.pairings[info.key] && st.pairings[info.key].demoting;
               if (!dry && !pending) {
                 const to = demotionTarget(info.key, tag, existing);
-                const kinds = st.icsOff ? ['utc', 'lcl', 'csv', 'xlsx'] : ['utc', 'lcl', 'csv', 'ics', 'xlsx'];
+                const kinds = st.icsOff ? ['utc', 'lcl', 'xlsx'] : ['utc', 'lcl', 'ics', 'xlsx'];
                 st.pairings[info.key] = openDemotion(st.pairings[info.key], to, kinds, Date.now());
                 st.savedAt = Date.now();
                 await persist();
@@ -2136,7 +2143,11 @@ RED_XF</cellXfs>
                 if (!dry) {
                   await deliver(utcPdf.blob, names.utc + '.pdf'); await deliver(lclPdf.blob, names.lcl + '.pdf');
                   if (c) {
-                    await deliver(new Blob([c.csv], { type: 'text/csv' }), outNames.csv, INBOUND);
+                    // v3.22 - the LogTen CSV is no longer produced (CJ, 21 Dec 2026). Suppressed at the OUTPUT layer
+                    // only: toCSV and its goldens stay, so the bundled converter keeps matching the two
+                    // app/core.js copies that are required to stay in step, and bringing it back is one line.
+                    // Unlike icsOff this is not a shared switch, so it takes effect on a device only once that
+                    // device has auto-updated to this version.
                     // v3.13 (CJ, 18 Dec 2026): the .ics can be switched off in the panel, now that CJs Logbook
                     // keeps the Work calendar up to date. Shared by every device through the drop box record.
                     if (!st.icsOff) await deliver(new Blob([c.ics], { type: 'text/calendar' }), outNames.ics, INBOUND);
@@ -2150,8 +2161,12 @@ RED_XF</cellXfs>
                   await persist();
                 }
                 savedFile(names.utc); savedFile(names.lcl);
-                if (partial) say(`${info.title} ${info.key}: PDFs hold the whole trip; the converter files cover ${c ? c.legs : 0} of ${conv.total} flights.`);
-                if (c) for (const k of st.icsOff ? ['csv', 'xlsx'] : ['csv', 'ics', 'xlsx']) { out.saved.push(outNames[k]); emit('ok', (dry ? 'Would save ' : 'Saved ') + outNames[k] + ' (Claude Inbound)'); }
+                if (partial) {
+                  const gw = conv.total - conv.csvTotal;
+                  say(`${info.title} ${info.key}: PDFs hold the whole trip; the payroll extract covers ${c ? c.csvLegs : 0} of ${conv.csvTotal} paid flights` +
+                      (gw ? ` (${gw} gateway${gw === 1 ? '' : 's'} carry no converter row).` : '.'));
+                }
+                if (c) for (const k of st.icsOff ? ['xlsx'] : ['ics', 'xlsx']) { out.saved.push(outNames[k]); emit('ok', (dry ? 'Would save ' : 'Saved ') + outNames[k] + ' (Claude Inbound)'); }
               },
             });
           } catch (e) { fail(`${t.label} ${t.start.slice(0, 10)}: ${e.message}`); }
