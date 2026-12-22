@@ -34,12 +34,25 @@ you tick. It installs and updates the same way, from its own raw link:
 
 https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/boa-batch-categorize.user.js
 
+## Other userscripts
+
+Each is separate from Pairing Saver. They install and update the same way, from their own raw links.
+
+| Script | What it does | Install |
+|---|---|---|
+| Bidline Ranker eCrew helper | Exports bidlines from eCrew's Bidline Bidding page, fills the Selection boxes from a Bidline Ranker list, and reads the bid triangle. It never saves a bid. | [ecrew-helper.user.js](https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/ecrew-helper.user.js) |
+| Atlas crew report downloader | Downloads Crew Sick Bank reports from GlobalNet, named by month | [atlas-crew-reports.user.js](https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/atlas-crew-reports.user.js) |
+| Crew Roster to iCal | Exports an Alaska Airlines Crew Access roster to a calendar file | [crew-roster-to-ical.user.js](https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/crew-roster-to-ical.user.js) |
+| Amazon order export | Exports your Amazon order list to CSV or JSON, and gathers invoices for printing | [amazon-order-export.user.js](https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/amazon-order-export.user.js) |
+| I-94 autofill | Fills the CBP "Get Most Recent I-94" form from details kept only in your browser | [i94-autofill.user.js](https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/i94-autofill.user.js) |
+
 ## This repository is a published artifact
 
-Development happens elsewhere. Only the built scripts are published here, so the raw URLs
-above are what every install follows.
+Pairing Saver and the Bidline Ranker helper are developed elsewhere, and only their built scripts
+are published here. The other scripts are kept only here. Either way, the raw URLs above are what
+every install follows, so don't rename or move these files.
 
-Before publishing a new version, bump the `@version` header **and** the matching in-script
+Before publishing a new version of Pairing Saver, bump the `@version` header **and** the matching in-script
 version constant together — `VERSION` in the saver, `helper` in `ops.status()` — then run the
 test suite. A version that does not increase will not reach any installed copy, and those
 pairs of version strings have drifted apart before.
