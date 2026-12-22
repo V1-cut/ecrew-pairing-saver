@@ -2,7 +2,7 @@
 // @name         BoA batch categorize: Business Miscellaneous
 // @description  Tick credit card transactions and set them all to "Business Expenses: Business Miscellaneous"
 // @namespace    v1-cut.boa-batch-categorize
-// @version      1.0.4
+// @version      1.0.5
 // @updateURL    https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/boa-batch-categorize.user.js
 // @downloadURL  https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/boa-batch-categorize.user.js
 // @match        https://secure.bankofamerica.com/myaccounts/*
@@ -309,7 +309,7 @@
     <button type="button" class="bbc-main" data-do="apply"></button>
     <button type="button" data-do="stop">Stop</button>
     <button type="button" data-do="all">Tick all purchases</button>
-    <button type="button" data-do="none">Clear</button>
+    <button type="button" data-do="none">Untick all</button>
     <button type="button" data-do="undo"></button>`;
     document.body.appendChild(panel);
     const button = (name) => panel.querySelector(`[data-do="${name}"]`);
@@ -331,7 +331,8 @@
       button('apply').textContent = `Categorize ${count} selected`;
       button('apply').disabled = running || !count;
       button('stop').hidden = !running;
-      button('all').disabled = button('none').disabled = running;
+      button('all').disabled = running;
+      button('none').disabled = running || !count;
       button('undo').textContent = `Undo last batch (${undoList.length})`;
       button('undo').hidden = running || !undoList.length;
       allRows().forEach((row) => {
