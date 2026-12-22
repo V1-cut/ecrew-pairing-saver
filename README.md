@@ -25,6 +25,15 @@ updates; one installed from the URL checks `@updateURL` and offers each new vers
 the whole point of this repository — these run on more than one machine, and installs that
 drift apart produce files that disagree with each other.
 
+## BoA batch categorize
+
+A separate Tampermonkey userscript, unrelated to eCrew. It adds checkboxes to the Bank of America
+credit card activity page and sets every ticked transaction to "Business Expenses: Business
+Miscellaneous". Unlike the eCrew scripts, it does change data: the category of the transactions
+you tick. It installs and updates the same way, from its own raw link:
+
+https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/boa-batch-categorize.user.js
+
 ## This repository is a published artifact
 
 Development happens elsewhere. Only the built scripts are published here, so the raw URLs
