@@ -2,7 +2,7 @@
 // @name         BoA batch categorize: Business Miscellaneous
 // @description  Tick credit card transactions and set them all to "Business Expenses: Business Miscellaneous"
 // @namespace    v1-cut.boa-batch-categorize
-// @version      1.0.3
+// @version      1.0.4
 // @updateURL    https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/boa-batch-categorize.user.js
 // @downloadURL  https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/boa-batch-categorize.user.js
 // @match        https://secure.bankofamerica.com/myaccounts/*
@@ -20,7 +20,8 @@
   'use strict';
 
   const RETRY_MS = 1500; // wait before retrying a transaction BoA refused
-  const MAX_REFUSED = 3; // stop after this many refused in a row
+  const CANT_UPDATE = 'TXN_UPDATE_ERR8'; // BoA won't recategorize this one, even by hand
+  const MAX_REFUSED = 3; // stop after this many refusals in a row for any other reason
   const WAIT_MS = 60000; // how long to wait for the transaction table to appear
 
   const TARGET = { code: '100', name: 'Business Expenses: Business Miscellaneous' };
@@ -94,14 +95,17 @@
       if (![400, 404, 409, 422].includes(xhr.status)) {
         return new StopError(`BoA did not answer normally (${xhr.status || status})`);
       }
-      return new RefusedError(`error ${xhr.status}${reason(xhr.responseText)}`);
+      const error = new RefusedError(`error ${xhr.status}`);
+      error.code = errorCode(xhr.responseText);
+      return error;
     }
 
-    // BoA's own explanation, if it is short text, with long ids and numbers hidden.
-    function reason(text) {
-      const plain = clean(text || '');
-      if (!plain || plain.startsWith('<')) return '';
-      return `, ${plain.replace(/[\w%+/=-]*\d{5,}[\w%+/=-]*|[0-9a-f]{16,}/gi, '…').slice(0, 200)}`;
+    function errorCode(text) {
+      try {
+        return String(JSON.parse(text).errorInfo[0].code || '');
+      } catch {
+        return '';
+      }
     }
 
     const postJson = (url, body, headers) =>
@@ -130,6 +134,8 @@
         merchant: merchant.textContent,
         code: clean(code.textContent),
         name: clean(details.querySelector('.lblCategoryName')?.textContent || ''),
+        // BoA warns that it allows "limited categorization changes" on these.
+        limited: details.querySelector('select.txnMerchantcategory').getAttribute('rel') !== 'Y',
       };
     }
 
@@ -167,17 +173,23 @@
     async function setCategory(job) {
       let before = null;
       for (let attempt = 1; ; attempt++) {
-        let step = 'reading it';
+        let details = null;
         try {
-          const details = await readDetails(job.row);
+          details = await readDetails(job.row);
           if (details.code === job.code) return before;
           before = { code: details.code, name: details.name };
-          step = 'saving it';
           await saveCategory(details, job.code);
           return before;
         } catch (err) {
           if (!(err instanceof RefusedError)) throw err;
-          if (attempt === 2) throw new RefusedError(`${step}: ${err.message}`);
+          if (attempt === 2) {
+            const notes = [];
+            if (err.code !== CANT_UPDATE) notes.push(err.code || err.message);
+            if (!details) notes.push('while reading it');
+            if (details?.limited) notes.push('limited by BoA');
+            err.note = notes.length ? ` (${notes.join(', ')})` : '';
+            throw err;
+          }
           await sleep(RETRY_MS);
           await checkCategory(TARGET);
         }
@@ -235,8 +247,11 @@
             if (err instanceof SkipError) {
               counts.skipped++;
             } else if (err instanceof RefusedError) {
-              refused.push(`${describe(job.row)} (${err.message})`);
-              if (++refusedInARow >= MAX_REFUSED) {
+              refused.push(describe(job.row) + err.note);
+              mark(job.row, 'bad', 'Refused by BoA');
+              boxOf(job.row).checked = false;
+              refusedInARow = err.code === CANT_UPDATE ? 0 : refusedInARow + 1;
+              if (refusedInARow >= MAX_REFUSED) {
                 throw new StopError(`BoA refused ${MAX_REFUSED} in a row`);
               }
             } else {
@@ -259,9 +274,10 @@
       if (refused.length) parts.push(`${refused.length} refused by BoA`);
       const left = jobs.length - counts.changed - counts.already - counts.skipped - refused.length;
       if (left) parts.push(`${left} not done`);
-      const notes = refused.map((text) => ` Refused: ${text}.`);
-      if (problem) notes.push(` Stopped: ${problem}.`);
-      setStatus(parts.join(', ') + '.' + notes.join(''), notes.length > 0);
+      const lines = [`${parts.join(', ')}.${problem ? ` Stopped: ${problem}.` : ''}`];
+      if (refused.length)
+        lines.push('Refused by BoA, shown in red:', ...refused.map((x) => `• ${x}`));
+      setStatus(lines.join('\n'), lines.length > 1 || !!problem);
       render();
     }
 
@@ -281,7 +297,7 @@
     #bbc-panel button.bbc-main { color: #fff; background: #012169; }
     #bbc-panel button:disabled { opacity: .45; cursor: default; }
     #bbc-panel button[hidden] { display: none; }
-    #bbc-status { max-height: 220px; overflow: auto; overflow-wrap: anywhere; }
+    #bbc-status { max-height: 220px; overflow: auto; overflow-wrap: anywhere; white-space: pre-line; }
     #bbc-status.bbc-error { color: #b00020; }`;
     document.head.appendChild(style);
 
