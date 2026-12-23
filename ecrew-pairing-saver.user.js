@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eCrew Pairing Saver
 // @namespace    v1-cut.pairing-saver
-// @version      3.22
+// @version      3.23
 // @description  Look-and-save only. After login, checks the previous, present and next bid month and saves changed Rosters and Pairings (UTC + LCL) with the Unified Converter's file names. No print dialog: pairing PDFs are built by the script.
 // @homepageURL  https://github.com/V1-cut/ecrew-pairing-saver
 // @supportURL   https://github.com/V1-cut/ecrew-pairing-saver/issues
@@ -1510,14 +1510,25 @@ RED_XF</cellXfs>
   const newerState = (a, b) => [a, b].filter(Boolean).sort((x, y) => (y.savedAt || 0) - (x.savedAt || 0))[0] || null;
   const runIdOf = d => d.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);      // 20261113-181500
 
-  const api = { unackDays, unackItems, eventShape, makeDrop, newerState, mergeState, runIdOf, bidMonth, bidMonthOf, shiftBidMonth, nextPairing, pairingFileNames, nextRoster, rosterFileNames, rosterFingerprint, rosterFingerprintV1,
+  /**
+   * v3.23 - may the payroll XLSX be left out of this save? Only when the WHOLE trip's paid legs
+   * are byte-identical to the ones behind the extract already in Claude Inbound. `payfp` is the
+   * hash of the converter's own CSV, which is gateway-free, so a trip that changed only in its
+   * gateway travel answers true here while the ICS and the two PDFs are still written: toICS keeps
+   * gateways, toCSV and payrollRows drop them. A part selection always writes, because the ticks
+   * are a deliberate pick and the file is named "part". A record from before 3.23 carries no payfp
+   * and so never suppresses anything.
+   */
+  const paidUnchanged = (last, payfp, partial) => !!(payfp && !partial && last && last.payfp && last.payfp === payfp);
+
+  const api = { paidUnchanged, unackDays, unackItems, eventShape, makeDrop, newerState, mergeState, runIdOf, bidMonth, bidMonthOf, shiftBidMonth, nextPairing, pairingFileNames, nextRoster, rosterFileNames, rosterFingerprint, rosterFingerprintV1,
     pairingInfo, rosterDayKey, savedKeyFor, hash, pairingSuffix, pairingRank, tripsOf, dutyGroups, legSnapshot, diffLegs, modelSnapshot, sameTrip, actualsMoved, significantChange, hiddenFromRoster, legTimes, rosterLine, rankFloorFromNames, rosterLetterFloor, demotionTarget, openDemotion, clearDemotion, demotionSatisfied, keyIso, tagOf, outputFileNames, makePdf, layoutDetails, pdfText, MONTHS, converter: typeof PSConv !== 'undefined' ? PSConv : null };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================================================================ browser
 
   if (window.top !== window) return;                    // dashboard only, not its frames
-  const VERSION = '3.22';
+  const VERSION = '3.23';
 
   // Which INSTALL wrote this file. The saver runs on more than one device and the revision
   // letters collide because neither instance can see the other's saves (payroll-script-bugs
@@ -2140,6 +2151,20 @@ RED_XF</cellXfs>
                   catch (e) { fail(`${info.title} ${info.key}: PDFs are fine, but converting the chosen flights failed: ${e.message}`); c = null; }
                 }
                 const outNames = outputFileNames(info.key + n.suffix + (partial ? ' part' : ''));
+                /**
+                 * v3.23 - the three converter outputs do NOT carry the same legs: toCSV and
+                 * payrollRows both drop gateways, toICS does not. So when a trip changes only in its
+                 * gateway travel the payroll XLSX is identical to the one the last save already put in
+                 * Claude Inbound, while the ICS has genuinely changed (the gateway is a calendar event)
+                 * and the two PDFs have changed with it. Re-emitting the XLSX puts a second copy of the
+                 * same extract in the Inbox to be injected twice (CJ, 22 Dec 2026).
+                 * The test is the hash of the WHOLE trip's CSV, not of a part selection: toCSV is the
+                 * converter's own view of the paid legs, so this cannot drift from what the XLSX carries
+                 * the way a second copy of the gateway rule here would. This is why 3.22 kept toCSV when
+                 * it stopped delivering the file.
+                 */
+                const payfp = conv ? hash(conv.csv) : null;
+                const paySame = paidUnchanged(last, payfp, partial);
                 if (!dry) {
                   await deliver(utcPdf.blob, names.utc + '.pdf'); await deliver(lclPdf.blob, names.lcl + '.pdf');
                   if (c) {
@@ -2151,13 +2176,13 @@ RED_XF</cellXfs>
                     // v3.13 (CJ, 18 Dec 2026): the .ics can be switched off in the panel, now that CJs Logbook
                     // keeps the Work calendar up to date. Shared by every device through the drop box record.
                     if (!st.icsOff) await deliver(new Blob([c.ics], { type: 'text/calendar' }), outNames.ics, INBOUND);
-                    await deliver(new Blob([c.xlsx], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), outNames.xlsx, INBOUND);
+                    if (!paySame) await deliver(new Blob([c.xlsx], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), outNames.xlsx, INBOUND);
                   }
                   if (movedFrom) delete st.pairings[movedFrom];
                   // The snapshot is of the whole pairing even when only a fragment was converted:
                   // the PDFs saved are complete, and the next run must compare against the whole trip.
                   // reserving is dropped here: the files are out, so this rank is no longer a claim.
-                  st.pairings[info.key] = { rank: n.rank, fp: info.fp, at: Date.now(), trip: info.title, route: t.croute, id: t.id, tag, msnap, ...(snap ? { legs: snap } : {}) };
+                  st.pairings[info.key] = { rank: n.rank, fp: info.fp, at: Date.now(), trip: info.title, route: t.croute, id: t.id, tag, msnap, ...(snap ? { legs: snap } : {}), ...(payfp ? { payfp } : {}) };
                   await persist();
                 }
                 savedFile(names.utc); savedFile(names.lcl);
@@ -2166,7 +2191,13 @@ RED_XF</cellXfs>
                   say(`${info.title} ${info.key}: PDFs hold the whole trip; the payroll extract covers ${c ? c.csvLegs : 0} of ${conv.csvTotal} paid flights` +
                       (gw ? ` (${gw} gateway${gw === 1 ? '' : 's'} carry no converter row).` : '.'));
                 }
-                if (c) for (const k of st.icsOff ? ['xlsx'] : ['ics', 'xlsx']) { out.saved.push(outNames[k]); emit('ok', (dry ? 'Would save ' : 'Saved ') + outNames[k] + ' (Claude Inbound)'); }
+                if (paySame) say(`${info.title} ${info.key}: the paid flights are unchanged (gateway travel only), so the payroll extract is the one already saved and is not written again.`);
+                if (c) {
+                  const emitted = [];
+                  if (!st.icsOff) emitted.push('ics');
+                  if (!paySame) emitted.push('xlsx');
+                  for (const k of emitted) { out.saved.push(outNames[k]); emit('ok', (dry ? 'Would save ' : 'Saved ') + outNames[k] + ' (Claude Inbound)'); }
+                }
               },
             });
           } catch (e) { fail(`${t.label} ${t.start.slice(0, 10)}: ${e.message}`); }
