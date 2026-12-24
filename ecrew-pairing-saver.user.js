@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         eCrew Pairing Saver
 // @namespace    v1-cut.pairing-saver
-// @version      3.23
-// @description  Look-and-save only. After login, checks the previous, present and next bid month and saves changed Rosters and Pairings (UTC + LCL) with the Unified Converter's file names. No print dialog: pairing PDFs are built by the script.
+// @version      3.24
+// @description  Look-and-save only. After login, checks the previous and present bid month and every published month ahead (so a 60-day award is covered) and saves changed Rosters and Pairings (UTC + LCL) with the Unified Converter's file names. No print dialog: pairing PDFs are built by the script.
 // @homepageURL  https://github.com/V1-cut/ecrew-pairing-saver
 // @supportURL   https://github.com/V1-cut/ecrew-pairing-saver/issues
 // @updateURL    https://raw.githubusercontent.com/V1-cut/ecrew-pairing-saver/main/ecrew-pairing-saver.user.js
@@ -1528,7 +1528,7 @@ RED_XF</cellXfs>
   // ================================================================ browser
 
   if (window.top !== window) return;                    // dashboard only, not its frames
-  const VERSION = '3.23';
+  const VERSION = '3.24';
 
   // Which INSTALL wrote this file. The saver runs on more than one device and the revision
   // letters collide because neither instance can see the other's saves (payroll-script-bugs
@@ -1871,6 +1871,12 @@ RED_XF</cellXfs>
     const months = [];
     if (st.rosters[monTag(prev.y, prev.m)] && !/^Hours /.test(st.rosters[monTag(prev.y, prev.m)].base)) months.push(prev);
     months.push(cur, shiftBidMonth(cur, 1));
+    // v3.24: a 60-day award publishes two bid months at once, so the forward end is not fixed at
+    // cur + 1. Each published month at the forward end adds the one after it (up to LOOKAHEAD
+    // months past cur), so the walk always probes one month beyond the last published one and
+    // stops there. for...of reads the array by index, so months pushed below are picked up.
+    const LOOKAHEAD = 3;
+    const lastForward = () => shiftBidMonth(cur, LOOKAHEAD);
     const seen = new Set();
     const indicators = {};
     const unack = { dates: [], months: [], items: [], shape: {} };                             // v3.8: for the logbook's red boxes
@@ -1889,6 +1895,7 @@ RED_XF</cellXfs>
         if (ua) { unack.dates.push(...ua); unack.months.push(mon); unack.items.push(...(unackItems(events) || [])); if (ua.length) say(`${head}: not yet acknowledged in eCrew: ${ua.join(', ')}.`); }
         unack.shape = { ...eventShape(events), ...unack.shape };
         rec.published = true;
+        if (bid === months[months.length - 1] && num(bid.from) < num(lastForward().from)) months.push(shiftBidMonth(bid, 1));
         Object.assign(indicators, sched.Indicators || {});
         if (bid !== prev) showPeriod(f, bid);
 
