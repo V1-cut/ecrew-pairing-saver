@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eCrew Pairing Saver
 // @namespace    v1-cut.pairing-saver
-// @version      3.24
+// @version      3.25
 // @description  Look-and-save only. After login, checks the previous and present bid month and every published month ahead (so a 60-day award is covered) and saves changed Rosters and Pairings (UTC + LCL) with the Unified Converter's file names. No print dialog: pairing PDFs are built by the script.
 // @homepageURL  https://github.com/V1-cut/ecrew-pairing-saver
 // @supportURL   https://github.com/V1-cut/ecrew-pairing-saver/issues
@@ -918,6 +918,13 @@ RED_XF</cellXfs>
 
   const tr = v => String(v == null ? '' : v).trim();
   const isLeg = s => /^[A-Z]{3}$/.test(tr(s.Departure)) && /^[A-Z]{3}$/.test(tr(s.Arrival)) && /^\d{4}$/.test(tr(s.Std));
+  // v3.25 - the rest block, by Kind, which the 22 Dec fixture proved exact: 3 is the rest block and
+  // 13 a 24-hour window, and no leg shares either. Kind 3 also carries the "REF:" continuation line
+  // that follows each hotel row, so only a row whose Flight holds a duration ("23:49") is a rest row.
+  const isRestRow = s => (+s.Kind === 3 && /^\d{1,3}:\d{2}$/.test(tr(s.Flight))) || +s.Kind === 13;
+  // How a rest row reads once rendered: "Rest <hotel> - <phone>" or "Rest: Tue15Dec 01:28 - ...",
+  // and the 24-hour window's own marker. Data, not a UI label, so it does not move with the language.
+  const isRestText = t => /^Rest\b/.test(tr(t)) || tr(t) === '24HR';
 
   /**
    * The date in a pairing's file name: the ROSTERING DAY of its first duty. A rostering day runs
@@ -972,7 +979,7 @@ RED_XF</cellXfs>
     const flown = s => /^A/i.test(tr(s.Atd)) && /^A/i.test(tr(s.Ata));
     const allFlown = operated.length > 0 && operated.every(flown);
     const title = (/Pairing (\S+)/.exec(cap) || [])[1] || '';
-    return { key, fp, allFlown, title, legs: legs.length, flights: legs.map(s => tr(s.Flight)), caption: cap };
+    return { key, fp, allFlown, title, legs: legs.length, flights: legs.map(s => tr(s.Flight)), caption: cap, restRows: sectors.filter(isRestRow).length };
   }
 
   /** Trips in a list of My Schedule events (resource A = current, PUB = published): one per pairing. */
@@ -1522,13 +1529,13 @@ RED_XF</cellXfs>
   const paidUnchanged = (last, payfp, partial) => !!(payfp && !partial && last && last.payfp && last.payfp === payfp);
 
   const api = { paidUnchanged, unackDays, unackItems, eventShape, makeDrop, newerState, mergeState, runIdOf, bidMonth, bidMonthOf, shiftBidMonth, nextPairing, pairingFileNames, nextRoster, rosterFileNames, rosterFingerprint, rosterFingerprintV1,
-    pairingInfo, rosterDayKey, savedKeyFor, hash, pairingSuffix, pairingRank, tripsOf, dutyGroups, legSnapshot, diffLegs, modelSnapshot, sameTrip, actualsMoved, significantChange, hiddenFromRoster, legTimes, rosterLine, rankFloorFromNames, rosterLetterFloor, demotionTarget, openDemotion, clearDemotion, demotionSatisfied, keyIso, tagOf, outputFileNames, makePdf, layoutDetails, pdfText, MONTHS, converter: typeof PSConv !== 'undefined' ? PSConv : null };
+    pairingInfo, rosterDayKey, savedKeyFor, hash, pairingSuffix, pairingRank, tripsOf, dutyGroups, legSnapshot, diffLegs, modelSnapshot, sameTrip, actualsMoved, significantChange, hiddenFromRoster, legTimes, rosterLine, rankFloorFromNames, rosterLetterFloor, demotionTarget, openDemotion, clearDemotion, demotionSatisfied, keyIso, tagOf, outputFileNames, makePdf, layoutDetails, pdfText, isRestRow, isRestText, MONTHS, converter: typeof PSConv !== 'undefined' ? PSConv : null };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================================================================ browser
 
   if (window.top !== window) return;                    // dashboard only, not its frames
-  const VERSION = '3.24';
+  const VERSION = '3.25';
 
   // Which INSTALL wrote this file. The saver runs on more than one device and the revision
   // letters collide because neither instance can see the other's saves (payroll-script-bugs
@@ -1767,7 +1774,28 @@ RED_XF</cellXfs>
       subtitle: (kind === 'UTC' ? 'All times UTC' : `All times local (${s.zone})`) + `     ${name}`,
       footer: `Saved from AIMS eCrew by Pairing Saver ${VERSION} on ${stamp} [${deviceTag()}]`,
     });
-    return { blob: new Blob([makePdf(pages, { title: name })], { type: 'application/pdf' }), pages: pages.map(p => p.texts) };
+    // v3.25 - until now this function verified only the five column headers and every flight in
+    // info.flights, i.e. the things that were already working: a dropped rest block passed silently,
+    // which is #71 (CJ, 21 Dec: rest missing from the saver's PDF while present in a PDF he saved
+    // from eCrew by hand). The model carries the rest rows (fixture, 22 Dec), so their absence from
+    // the output is checkable here, and the two layers are worth separating because they have
+    // different causes: `texts` is the SCRAPE, `pages` is what the layout kept.
+    //   absent from both  -> the details page itself showed none: the grid or $view, not the layout
+    //   in the scrape only -> layoutDetails dropped them (its one row-dropping filter is the
+    //                         merged-cell overlay dedupe: same string within 3px in x and y)
+    // WARNS, never throws, and the whole thing is wrapped: if rest really is absent today this must
+    // not stop a save, and a fault in the check must never cost a pairing.
+    let restWarning = null;
+    try {
+      if (info.restRows > 0) {
+        const inScrape = texts.some(isRestText);
+        const inPdf = pages.some(p => p.texts.some(t => isRestText(t.str)));
+        const many = info.restRows === 1 ? '' : 's';
+        if (!inScrape) restWarning = `${name}: ${info.restRows} rest row${many} in eCrew's own data, none on the details page — the grid or its view is dropping them, not the PDF layout (#71).`;
+        else if (!inPdf) restWarning = `${name}: ${info.restRows} rest row${many} on the details page, none in the PDF — the layout is dropping them (#71).`;
+      }
+    } catch (e) { /* a check must never cost a save */ }
+    return { blob: new Blob([makePdf(pages, { title: name })], { type: 'application/pdf' }), pages: pages.map(p => p.texts), restWarning };
   }
 
   // Browsers drop downloads that a page fires too close together. Safari needs well under a second;
@@ -2117,11 +2145,13 @@ RED_XF</cellXfs>
             if (hadSnap && hiddenFromRoster(last.msnap, msnap)) pairingRetimed = true;
             say(`${info.title} ${info.key}: ${movedFrom ? 'moved from ' + movedFrom : last ? `changed — ${why}` : 'first save'}${n.rank === 100 ? ' (final)' : ''}.`);
             const utcPdf = detailsPdf(pg.g, info, 'UTC', names.utc);
+            if (utcPdf.restWarning) say(utcPdf.restWarning);
             pg.close(); pg = null;
             pg = await openDetails(f, utcUrl.replace(/([?&])tm=0(&|$)/, '$1tm=2$2'));
             const lclInfo = pairingInfo(pg.g.model);
             if (lclInfo.flights.join() !== info.flights.join()) throw new Error('The local-time page lists different flights.');
             const lclPdf = detailsPdf(pg.g, lclInfo, 'LCL', names.lcl);
+            if (lclPdf.restWarning) say(lclPdf.restWarning);
             pg.close(); pg = null;
             // The Unified Converter's Pairing PDFs + Payroll steps, run here on the same text that went into the PDFs.
             let conv = null;
