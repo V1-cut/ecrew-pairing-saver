@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eCrew Pairing Saver
 // @namespace    v1-cut.pairing-saver
-// @version      3.25
+// @version      3.26
 // @description  Look-and-save only. After login, checks the previous and present bid month and every published month ahead (so a 60-day award is covered) and saves changed Rosters and Pairings (UTC + LCL) with the Unified Converter's file names. No print dialog: pairing PDFs are built by the script.
 // @homepageURL  https://github.com/V1-cut/ecrew-pairing-saver
 // @supportURL   https://github.com/V1-cut/ecrew-pairing-saver/issues
@@ -720,6 +720,10 @@ RED_XF</cellXfs>
  *   v3.2: state keeps a per-leg snapshot beside each pairing's fingerprint, so the picker marks every flight
  *   CHANGED or NEW against the last save, lists the flights that have gone, and ticks only the new and
  *   changed ones by default ("Only changes" restores that) -- the fragment the user wants is pre-selected.
+ *   v3.26: the panel has a "Stop", enabled only while a run is going. It is cooperative, not a kill: the item
+ *   under way is finished -- a save is all-or-nothing across its five outputs -- and the run then stops before
+ *   the next month, trip, letter reservation or save. An eCrew request already in flight is not aborted, so the
+ *   stop lands at the next boundary. With the picker open, Stop closes it and saves nothing.
  */
 
 (function () {
@@ -1535,7 +1539,7 @@ RED_XF</cellXfs>
   // ================================================================ browser
 
   if (window.top !== window) return;                    // dashboard only, not its frames
-  const VERSION = '3.25';
+  const VERSION = '3.26';
 
   // Which INSTALL wrote this file. The saver runs on more than one device and the revision
   // letters collide because neither instance can see the other's saves (payroll-script-bugs
@@ -1817,7 +1821,7 @@ RED_XF</cellXfs>
 
   // ================================================================ the run
 
-  let running = null;
+  let running = null, stopping = false, pickAbort = null;
   const listeners = [];
   const emit = (kind, msg) => { for (const l of listeners) { try { l(kind, msg); } catch (e) { } } };
 
@@ -1831,8 +1835,28 @@ RED_XF</cellXfs>
    */
   function run(opts = {}) {
     if (running) return running;
-    running = doRun(opts).finally(() => { running = null; });
+    stopping = false;
+    running = doRun(opts).finally(() => { running = null; stopping = false; pickAbort = null; });
+    // v3.26: so Stop is live for a run started from anywhere, not only from a panel button
+    // (the companion script and window.PairingSaver.run both come in here without calling sync).
+    try { sync(); } catch (e) { }
     return running;
+  }
+
+  /**
+   * v3.26 - the panel's "Stop". COOPERATIVE, not a kill: a run is stopped BETWEEN items, never
+   * inside one. A save is all-or-nothing across its five outputs (both PDFs plus the converter's),
+   * so a job already under way is always finished; what Stop prevents is the next month, the next
+   * trip, the next letter reservation and the next save. An eCrew request already in flight is not
+   * aborted either, so the stop lands at the next boundary rather than at once. Returns true if a
+   * run was asked to stop.
+   */
+  function stopRun() {
+    if (!running || stopping) return false;
+    stopping = true;
+    emit('log', 'Stopping: the item under way will be finished, then nothing further is saved.');
+    if (pickAbort) { const a = pickAbort; pickAbort = null; try { a(); } catch (e) { } }
+    return true;
   }
 
   async function doRun(opts) {
@@ -1846,11 +1870,19 @@ RED_XF</cellXfs>
     const choose = !dry && typeof opts.choose === 'function' ? opts.choose : null;
     // With a picker, each item's save is held back as a closure and run only if it is ticked.
     const held = [];
-    const commit = async job => { if (choose) { held.push(job); return; } await job.run(); };
-    const out = { version: VERSION, dryRun: dry, picked: !!choose, saved: [], unchanged: [], notes: [], errors: [], months: [] };
+    const commit = async job => { if (choose) { held.push(job); return; } if (stopped()) { say(`${job.label}: ready, not saved (stopped).`); return; } await job.run(); };
+    const out = { version: VERSION, dryRun: dry, picked: !!choose, stopped: false, saved: [], unchanged: [], notes: [], errors: [], months: [] };
     const say = m => { out.notes.push(m); emit('log', m); };
     const fail = m => { out.errors.push(m); emit('err', m); };
     const savedFile = n => { out.saved.push(n + '.pdf'); emit('ok', (dry ? 'Would save ' : 'Saved ') + n + '.pdf'); };
+    // v3.26 - checked at each boundary where stopping is safe: see stopRun(). Says so once.
+    let stopNoted = false;
+    const stopped = () => {
+      if (!stopping) return false;
+      out.stopped = true;
+      if (!stopNoted) { stopNoted = true; say('Stopped on request; nothing further was saved.'); }
+      return true;
+    };
 
     let f;
     try { f = await openMySchedule(); } catch (e) { fail(e.message); emit('done', out); return out; }
@@ -1910,6 +1942,7 @@ RED_XF</cellXfs>
     const unack = { dates: [], months: [], items: [], shape: {} };                             // v3.8: for the logbook's red boxes
 
     for (const bid of months) {
+      if (stopped()) break;
       const mon = monTag(bid.y, bid.m);
       const fmt = p => pad2(p.d) + MONTHS[p.m - 1];
       const head = `${mon} (${fmt(bid.from)} - ${fmt(bid.to)})`;
@@ -1934,6 +1967,7 @@ RED_XF</cellXfs>
         let lastR = st.rosters[mon] || null;
         let pairingRetimed = false;                      // only a hidden retime forces the roster
         const doRoster = async () => {
+        if (stopped()) return;                           // a stop must not start the roster save either
         try {
           const utc = await rosterExport(f, bid.fromIso, bid.toIso, '2');           // 2 = UTC
           if (!/All times in UTC/i.test(utc.text)) throw new Error('The UTC report did not say "All times in UTC".');
@@ -1984,6 +2018,7 @@ RED_XF</cellXfs>
         // ---- pairings (current version, incl. unacknowledged changes)
         try {
         for (const t of tripsOf(events, false)) {
+          if (stopped()) break;
           if (seen.has(t.id)) continue;
           seen.add(t.id);
           let pg = null;
@@ -2095,6 +2130,7 @@ RED_XF</cellXfs>
              * collision. The reservation carries last.msnap / last.legs forward so the crash does not
              * also blind the next run's change comparison.
              */
+            if (stopped()) continue;                                      // stop before a letter is claimed, so none is burnt
             if (!dry && drop && !n.unchanged) {
               let claimed = false;
               for (let attempt = 0; attempt < 4 && !claimed; attempt++) {
@@ -2251,8 +2287,9 @@ RED_XF</cellXfs>
         try { chosen = (await choose(held, out)) || []; }
         catch (e) { fail(`Choosing was cancelled (${e.message}). Nothing was saved.`); chosen = []; }
       }
-      if (!chosen.length) say('Nothing was chosen; nothing saved.');
+      if (!chosen.length && !stopped()) say('Nothing was chosen; nothing saved.');
       for (const { job, keep } of chosen) {
+        if (stopped()) break;
         try { await job.run(keep); } catch (e) { fail(`${job.label}: ${e.message}`); }
       }
     }
@@ -2260,7 +2297,8 @@ RED_XF</cellXfs>
     out.unack = unack.dates;
     if (!dry) st.unack = { dates: [...new Set(unack.dates)].sort(), items: unack.items, eventFields: unack.shape, at: new Date().toISOString(), src: `Pairing Saver ${VERSION}: eCrew My Schedule, current vs published, ${unack.months.join(' ') || 'no month to compare'}` };
     if (!dry) { st.lastRun = { at: Date.now(), saved: out.saved, errors: out.errors, device: navigator.platform }; try { await persist(); } catch (e) { fail('Could not update the record in the drop box: ' + e.message); } }
-    say(out.saved.length ? `${dry ? 'Would save' : 'Saved'} ${out.saved.length} file(s).` : 'Nothing has changed; nothing saved.');
+    say(out.saved.length ? `${dry ? 'Would save' : 'Saved'} ${out.saved.length} file(s)${out.stopped ? ', then stopped' : ''}.`
+        : out.stopped ? 'Stopped; nothing was saved.' : 'Nothing has changed; nothing saved.');
     emit('done', out);
     return out;
   }
@@ -2470,7 +2508,8 @@ RED_XF</cellXfs>
         toggle.textContent = items.every((_, k) => sel[k].every(Boolean)) ? 'Select none' : 'Select all';
       }
 
-      const finish = result => { box.remove(); count.remove(); bar.remove(); resolve(result); };
+      const finish = result => { pickAbort = null; box.remove(); count.remove(); bar.remove(); resolve(result); };
+      pickAbort = () => finish([]);                                    // v3.26: Stop closes the picker, saving nothing
       toggle.addEventListener('click', () => {
         const on = !items.every((_, k) => sel[k].every(Boolean));             // anything unticked → tick all
         items.forEach((_, k) => { sel[k] = sel[k].map(() => on); });
@@ -2487,7 +2526,7 @@ RED_XF</cellXfs>
     });
   }
 
-  let panel = null, logBox = null, btns = [], icsBtn = null;
+  let panel = null, logBox = null, btns = [], icsBtn = null, stopBtn = null;
   function showPanel() {
     if (panel) { panel.style.display = ''; return; }
     logBox = h('div', {});
@@ -2497,6 +2536,8 @@ RED_XF</cellXfs>
       h('button', { class: 'sec', onclick: () => { logBox.textContent = ''; run({ choose: pickItems }); sync(); } }, 'Check, choose and save…'),
       h('button', { class: 'sec', onclick: () => go(true) }, 'Check only'),
       h('button', { class: 'sec', onclick: fixLetter }, 'Fix a letter…'),
+      // v3.26 - enabled only while a run is going. Finishes the item under way, then stops.
+      stopBtn = h('button', { class: 'sec', disabled: 'disabled', onclick: () => { stopRun(); sync(); } }, 'Stop'),
       icsBtn = h('button', { class: 'sec', onclick: async () => {
         try {
           const off = await setIcsOff(!(await icsIsOff()));
@@ -2510,7 +2551,11 @@ RED_XF</cellXfs>
     document.body.append(panel);
     icsIsOff().then(off => { icsBtn.textContent = `Calendar .ics: ${off ? 'Off' : 'On'}`; }, () => { });
   }
-  const sync = () => { for (const b of btns.slice(0, 4)) b.disabled = !!running; if (running) running.finally(() => setTimeout(sync, 0)); };
+  const sync = () => {
+    for (const b of btns.slice(0, 4)) b.disabled = !!running;
+    if (stopBtn) { stopBtn.disabled = !running || stopping; stopBtn.textContent = stopping ? 'Stopping…' : 'Stop'; }
+    if (running) running.finally(() => setTimeout(sync, 0));
+  };
   listeners.push((kind, msg) => {
     if (!logBox || kind === 'done') return;
     logBox.append(h('div', { class: kind === 'ok' ? 'ok' : kind === 'err' ? 'err' : 'l' }, msg));
@@ -2571,6 +2616,6 @@ RED_XF</cellXfs>
     setTimeout(() => { showPanel(); logBox.textContent = ''; run({}); sync(); }, 2500);
   }
 
-  window.PairingSaver = { version: VERSION, run, pickItems, dutyGroups, loadState, saveState, setLastPairing, chooseFolder, saveFolder, onEvent: l => listeners.push(l), _: { scheduleFor, openMySchedule, tripsOf, openDetails, scrapeDetails, detailsPdf, rosterExport, call, flt1Params, pairingInfo } };
+  window.PairingSaver = { version: VERSION, run, stopRun, pickItems, dutyGroups, loadState, saveState, setLastPairing, chooseFolder, saveFolder, onEvent: l => listeners.push(l), _: { scheduleFor, openMySchedule, tripsOf, openDetails, scrapeDetails, detailsPdf, rosterExport, call, flt1Params, pairingInfo } };
   if (document.body) boot(); else addEventListener('DOMContentLoaded', boot);
 })();
